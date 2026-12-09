@@ -28,9 +28,9 @@ local debugOn = false
 local conn = nil
 local errWarned = false
 
--- auto firefly (walks to the nearest Firefly parent model)
+-- auto firefly (locks onto one Firefly_Body until it disappears)
 local fireflyOn = false
-local fireflyInterval = 1.5 -- seconds before finding/recomputing the nearest Firefly
+local fireflyInterval = 0.2 -- seconds between path refreshes for the locked Firefly
 local lastFireflyUpdate = 0
 local fireflyWarned = false
 local fireflyWalking = false
@@ -997,30 +997,40 @@ local function getFireflyBody(firefly)
 	return nil
 end
 
-local function getNearestFireflyBody(hrp)
-	local meadow = getPath(workspace, "Worlds", "World2", "FireflyMeadowClient")
-	if not meadow then
-		return nil, nil
+local function getFireflyMeadow()
+	return getPath(workspace, "Worlds", "World2", "FireflyMeadowClient")
+end
+
+local function isFireflyTargetValid(body, meadow)
+	return body ~= nil
+		and body.Parent ~= nil
+		and meadow ~= nil
+		and body:IsDescendantOf(meadow)
+end
+
+-- This scan is only used when acquiring a new target, not on every movement tick.
+local function getNearestFireflyBody(hrp, meadow)
+	if not hrp or not meadow then
+		return nil
 	end
 
-	local nearestBody, nearestPosition = nil, nil
+	local nearestBody = nil
 	local nearestDistance = math.huge
 
 	for _, obj in ipairs(meadow:GetDescendants()) do
 		if obj.Name == "Firefly" and obj:IsA("Model") then
 			local body = getFireflyBody(obj)
-			if body and body:IsDescendantOf(meadow) then
+			if body and isFireflyTargetValid(body, meadow) then
 				local distance = (hrp.Position - body.Position).Magnitude
 				if distance < nearestDistance then
 					nearestBody = body
-					nearestPosition = body.Position
 					nearestDistance = distance
 				end
 			end
 		end
 	end
 
-	return nearestBody, nearestPosition
+	return nearestBody
 end
 
 local function fireflyStep(now)
@@ -1033,31 +1043,41 @@ local function fireflyStep(now)
 	local myRunId = fireflyRunId
 
 	task.spawn(function()
-		local lastTarget = nil
+		local lockedTarget = nil
 		local nextRepath = 0
+		local warnedNoTarget = false
 
 		while alive and fireflyOn and fireflyRunId == myRunId do
 			local character = LocalPlayer.Character
 			local hrp = getHRP()
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local meadow = getFireflyMeadow()
 
 			if not hrp or not humanoid or humanoid.Health <= 0 then
-				lastTarget = nil
+				lockedTarget = nil
 				task.wait(0.1)
 			else
-				local targetBody, targetPosition = getNearestFireflyBody(hrp)
-				if not targetBody or not targetPosition then
-					if not fireflyWarned then
-						fireflyWarned = true
-						warn("[ReelHelper] couldn't find Firefly > Firefly_Body under FireflyMeadowClient")
+				-- Keep the selected Firefly until it is removed. Search again only
+				-- when that exact Firefly_Body disappears from the meadow.
+				if not isFireflyTargetValid(lockedTarget, meadow) then
+					lockedTarget = getNearestFireflyBody(hrp, meadow)
+					nextRepath = 0 -- acquire and route to the next target immediately
+				end
+
+				if not lockedTarget then
+					if not warnedNoTarget then
+						warnedNoTarget = true
+						warn("[ReelHelper] no Firefly > Firefly_Body targets found")
 					end
-					lastTarget = nil
-					task.wait(0.15)
+					-- Cancel the previous destination if the old target vanished
+					-- and there is not another Firefly to move toward yet.
+					humanoid:MoveTo(hrp.Position)
+					task.wait(0.1)
 				else
-					fireflyWarned = false
-					local targetChanged = targetBody ~= lastTarget
-					if targetChanged or os.clock() >= nextRepath then
-						lastTarget = targetBody
+					warnedNoTarget = false
+					local targetPosition = lockedTarget.Position
+
+					if os.clock() >= nextRepath then
 						local path = PathfindingService:CreatePath({
 							AgentRadius = 2,
 							AgentHeight = 5,
@@ -1068,32 +1088,39 @@ local function fireflyStep(now)
 							path:ComputeAsync(hrp.Position, targetPosition)
 						end)
 
-						if computed and path.Status == Enum.PathStatus.Success then
-							local waypoints = path:GetWaypoints()
-							local nextWaypoint = waypoints[2] or waypoints[1]
-							if nextWaypoint then
-								if nextWaypoint.Action == Enum.PathWaypointAction.Jump then
-									humanoid.Jump = true
+						-- ComputeAsync can yield, so confirm the locked target still exists.
+						if isFireflyTargetValid(lockedTarget, meadow) then
+							targetPosition = lockedTarget.Position
+							if computed and path.Status == Enum.PathStatus.Success then
+								local waypoints = path:GetWaypoints()
+								local nextWaypoint = waypoints[2] or waypoints[1]
+								if nextWaypoint then
+									if nextWaypoint.Action == Enum.PathWaypointAction.Jump then
+										humanoid.Jump = true
+									end
+									-- Replace the destination directly, without waiting for MoveToFinished.
+									humanoid:MoveTo(nextWaypoint.Position)
+								else
+									humanoid:MoveTo(targetPosition)
 								end
-								-- Issue the next MoveTo immediately. Do not wait for MoveToFinished,
-								-- so a fresh path can replace the destination without pausing.
-								humanoid:MoveTo(nextWaypoint.Position)
+							else
+								-- Fallback if no valid path is available.
+								humanoid:MoveTo(targetPosition)
 							end
 						else
-							-- Keep walking toward the live target position if pathfinding
-							-- temporarily fails; the next loop will try a fresh path.
-							humanoid:MoveTo(targetPosition)
+							lockedTarget = nil
+							nextRepath = 0
 						end
 
 						nextRepath = os.clock() + math.max(0.1, fireflyInterval)
 					end
+
 					task.wait(0.05)
 				end
 			end
 		end
 
-		-- Stop the old destination only when the feature is actually disabled
-		-- or this worker is replaced.
+		-- Stop only when the feature is disabled or this worker is replaced.
 		if not fireflyOn or fireflyRunId ~= myRunId then
 			local currentHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 			local currentRoot = getHRP()
@@ -1582,7 +1609,7 @@ MiscTab:CreateToggle({
 		if not value then
 			fireflyRunId += 1
 		end
-		dbg(value and "walking to nearest Firefly" or "auto Firefly walk stopped")
+		dbg(value and "locking onto nearest Firefly and walking" or "auto Firefly walk stopped")
 	end,
 })
 
