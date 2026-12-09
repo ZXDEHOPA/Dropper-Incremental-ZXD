@@ -982,54 +982,76 @@ end
 
 -- ===== auto firefly =====
 
-local function getFireflyBody(firefly)
-	if not firefly then
-		return nil
-	end
-
-	-- Expected hierarchy: Firefly (Model) > Firefly_Body (BasePart)
-	local body = firefly:FindFirstChild("Firefly_Body", true)
-	if body and body:IsA("BasePart") then
-		return body
-	end
-
-	return nil
-end
-
 local function getFireflyMeadow()
 	return getPath(workspace, "Worlds", "World2", "FireflyMeadowClient")
 end
 
-local function isFireflyTargetValid(body, meadow)
-	return body ~= nil
-		and body.Parent ~= nil
+local function isFireflyModelValid(model, meadow)
+	return model ~= nil
+		and model:IsA("Model")
+		and model.Parent ~= nil
 		and meadow ~= nil
-		and body:IsDescendantOf(meadow)
+		and model:IsDescendantOf(meadow)
 end
 
--- This scan is only used when acquiring a new target, not on every movement tick.
-local function getNearestFireflyBody(hrp, meadow, visited)
-	if not hrp or not meadow then
+-- Treat the Firefly model and every BasePart inside it as one target.
+-- Pick the closest child part only to determine the model's destination.
+local function getFireflyModelPosition(model, origin)
+	if not model then
 		return nil
 	end
 
-	local nearestBody = nil
+	local nearestPosition = nil
+	local nearestDistance = math.huge
+
+	for _, child in ipairs(model:GetDescendants()) do
+		if child:IsA("BasePart") then
+			local distance = (origin - child.Position).Magnitude
+			if distance < nearestDistance then
+				nearestDistance = distance
+				nearestPosition = child.Position
+			end
+		end
+	end
+
+	if not nearestPosition then
+		local ok, pivot = pcall(function()
+			return model:GetPivot()
+		end)
+		if ok then
+			nearestPosition = pivot.Position
+		end
+	end
+
+	return nearestPosition
+end
+
+-- Scan only when choosing a new target. The selected Firefly model stays locked
+-- for the whole trip, and its destination coordinate is captured once.
+local function getNearestFireflyModel(hrp, meadow, visited)
+	if not hrp or not meadow then
+		return nil, nil
+	end
+
+	local nearestModel = nil
+	local nearestPosition = nil
 	local nearestDistance = math.huge
 
 	for _, obj in ipairs(meadow:GetDescendants()) do
-		if obj.Name == "Firefly" and obj:IsA("Model") then
-			local body = getFireflyBody(obj)
-			if body and isFireflyTargetValid(body, meadow) and not (visited and visited[body]) then
-				local distance = (hrp.Position - body.Position).Magnitude
+		if obj.Name == "Firefly" and obj:IsA("Model") and not (visited and visited[obj]) then
+			local position = getFireflyModelPosition(obj, hrp.Position)
+			if position then
+				local distance = (hrp.Position - position).Magnitude
 				if distance < nearestDistance then
-					nearestBody = body
+					nearestModel = obj
+					nearestPosition = position
 					nearestDistance = distance
 				end
 			end
 		end
 	end
 
-	return nearestBody
+	return nearestModel, nearestPosition
 end
 
 local function fireflyStep(now)
@@ -1043,14 +1065,9 @@ local function fireflyStep(now)
 
 	task.spawn(function()
 		local visitedTargets = setmetatable({}, { __mode = "k" })
+
 		local function stillRunning()
 			return alive and fireflyOn and fireflyRunId == myRunId
-		end
-
-		local function stopCurrentMove(humanoid, hrp)
-			if humanoid and hrp and humanoid.Parent then
-				humanoid:MoveTo(hrp.Position)
-			end
 		end
 
 		while stillRunning() do
@@ -1062,111 +1079,63 @@ local function fireflyStep(now)
 			if not hrp or not humanoid or humanoid.Health <= 0 then
 				task.wait(0.1)
 			else
-				-- Acquire the nearest Firefly once, then freeze its coordinates.
-				local target = getNearestFireflyBody(hrp, meadow, visitedTargets)
-				if not target then
-					if not fireflyWarned then
-						fireflyWarned = true
-						warn("[ReelHelper] no Firefly > Firefly_Body targets found")
-					end
+				local target, destination = getNearestFireflyModel(hrp, meadow, visitedTargets)
+
+				if not target or not destination then
+					-- All currently available Fireflies were visited; begin another pass.
+					visitedTargets = setmetatable({}, { __mode = "k" })
 					task.wait(math.max(0.1, fireflyInterval))
 				else
 					fireflyWarned = false
-					local destination = target.Position -- saved coordinate; do not track target movement
+					-- One MoveTo command for the saved coordinate avoids waypoint-by-waypoint
+					-- pauses that caused the previous stuttering.
+					local reached = false
+					local moveFinishedConnection = humanoid.MoveToFinished:Connect(function(success)
+						reached = success
+					end)
+					humanoid:MoveTo(destination)
+
+					local distance = (hrp.Position - destination).Magnitude
+					local timeoutAt = os.clock() + math.max(4, distance / math.max(humanoid.WalkSpeed, 1) * 2 + 3)
 					local targetWasLost = false
 
-					local path = PathfindingService:CreatePath({
-						AgentRadius = 2,
-						AgentHeight = 5,
-						AgentCanJump = true,
-					})
-
-					local computed = pcall(function()
-						path:ComputeAsync(hrp.Position, destination)
-					end)
-
-					if computed and path.Status == Enum.PathStatus.Success then
-						local waypoints = path:GetWaypoints()
-						for index = 2, #waypoints do
-							if not stillRunning() then
-								break
-							end
-
-							-- If this Firefly disappears during the trip, abandon it and scan again.
-							if not isFireflyTargetValid(target, meadow) then
-								targetWasLost = true
-								break
-							end
-
-							local waypoint = waypoints[index]
-							if waypoint.Action == Enum.PathWaypointAction.Jump then
-								humanoid.Jump = true
-							end
-
-							local reached = false
-							local finishedConnection = humanoid.MoveToFinished:Connect(function(success)
-								reached = success
-							end)
-							humanoid:MoveTo(waypoint.Position)
-
-							local distance = (hrp.Position - waypoint.Position).Magnitude
-							local speed = math.max(humanoid.WalkSpeed, 1)
-							local timeoutAt = os.clock() + math.max(3, distance / speed * 2 + 2)
-							while stillRunning() and not reached and os.clock() < timeoutAt do
-								if not isFireflyTargetValid(target, meadow) then
-									targetWasLost = true
-										break
-								end
-								task.wait(0.05)
-							end
-							finishedConnection:Disconnect()
-
-							if targetWasLost or not reached then
-								break
-							end
+					while stillRunning() and not reached and os.clock() < timeoutAt do
+						if not isFireflyModelValid(target, meadow) then
+							targetWasLost = true
+							break
 						end
-					else
-						-- If pathfinding cannot build a route, try a direct MoveTo to the saved point.
-						humanoid:MoveTo(destination)
-						local reached = false
-						local finishedConnection = humanoid.MoveToFinished:Connect(function(success)
-							reached = success
-						end)
-						local distance = (hrp.Position - destination).Magnitude
-						local timeoutAt = os.clock() + math.max(3, distance / math.max(humanoid.WalkSpeed, 1) * 2 + 2)
-						while stillRunning() and not reached and os.clock() < timeoutAt do
-							if not isFireflyTargetValid(target, meadow) then
-								targetWasLost = true
-								break
-							end
-							task.wait(0.05)
-						end
-						finishedConnection:Disconnect()
+						task.wait(0.1)
 					end
 
-					-- Mark this Firefly as visited so the next scan selects a different one.
-					if not targetWasLost and isFireflyTargetValid(target, meadow) then
-						visitedTargets[target] = true
+					moveFinishedConnection:Disconnect()
+
+					if targetWasLost or not reached then
+						-- Cancel the old destination only when abandoning it or timing out.
+						if humanoid.Parent and hrp.Parent then
+							humanoid:MoveTo(hrp.Position)
+						end
 					end
-					-- Stop at the saved destination before acquiring the next Firefly.
-					stopCurrentMove(humanoid, hrp)
+					-- Mark the attempted model so an unreachable target cannot trap the loop.
+					visitedTargets[target] = true
+
 					if not stillRunning() then
 						break
 					end
-					if targetWasLost then
-						-- Immediately loop and find another target.
-						continue
+					-- If the Firefly disappeared, loop immediately. Otherwise pause very briefly
+					-- after arrival before selecting the next closest unvisited model.
+					if not targetWasLost then
+						task.wait(0.05)
 					end
-
-					-- Reached the saved coordinate (or the move timed out): stop, then scan again.
-					task.wait(0.05)
 				end
 			end
 		end
 
-		local currentHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		local currentCharacter = LocalPlayer.Character
+		local currentHumanoid = currentCharacter and currentCharacter:FindFirstChildOfClass("Humanoid")
 		local currentRoot = getHRP()
-		stopCurrentMove(currentHumanoid, currentRoot)
+		if currentHumanoid and currentRoot then
+			currentHumanoid:MoveTo(currentRoot.Position)
+		end
 		fireflyWalking = false
 	end)
 end
