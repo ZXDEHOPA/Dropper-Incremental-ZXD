@@ -2,6 +2,7 @@
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local GuiService = game:GetService("GuiService")
 local LocalPlayer = Players.LocalPlayer
@@ -27,12 +28,13 @@ local debugOn = false
 local conn = nil
 local errWarned = false
 
--- auto firefly (keeps the Firefly model above the local player)
+-- auto firefly (walks to the nearest Firefly parent model)
 local fireflyOn = false
-local fireflyHeight = 6 -- studs above the player's HumanoidRootPart
-local fireflyInterval = 0.05 -- seconds between position updates
+local fireflyInterval = 1.5 -- seconds before finding/recomputing the nearest Firefly
 local lastFireflyUpdate = 0
 local fireflyWarned = false
+local fireflyWalking = false
+local fireflyRunId = 0
 
 -- auto fish
 local autoOn = false
@@ -981,41 +983,145 @@ end
 
 -- ===== auto firefly =====
 
+local function getFireflyPosition(target)
+	if not target or not target.Parent then
+		return nil
+	end
+
+	if target:IsA("Model") then
+		return target:GetPivot().Position
+	elseif target:IsA("BasePart") then
+		return target.Position
+	end
+
+	return nil
+end
+
+local function getNearestFirefly(hrp)
+	local meadow = getPath(workspace, "Worlds", "World2", "FireflyMeadowClient")
+	if not meadow then
+		return nil, nil
+	end
+
+	local nearest, nearestPosition = nil, nil
+	local nearestDistance = math.huge
+	local checked = {}
+
+	for _, obj in ipairs(meadow:GetDescendants()) do
+		if obj.Name == "Firefly" then
+			-- If Firefly is inside a model, target that parent model.
+			local target = obj:IsA("Model") and obj or obj:FindFirstAncestorOfClass("Model")
+			if target == meadow then
+				target = obj -- don't use the whole meadow as the target
+			end
+			if not target then
+				target = obj:IsA("BasePart") and obj or nil
+			end
+
+			if target and not checked[target] then
+				checked[target] = true
+				local position = getFireflyPosition(target)
+				if position then
+					local distance = (hrp.Position - position).Magnitude
+					if distance < nearestDistance then
+						nearest = target
+						nearestPosition = position
+						nearestDistance = distance
+					end
+				end
+			end
+		end
+	end
+
+	return nearest, nearestPosition
+end
+
 local function fireflyStep(now)
-	if not fireflyOn or now - lastFireflyUpdate < fireflyInterval then
+	if not fireflyOn or fireflyWalking or now - lastFireflyUpdate < fireflyInterval then
 		return
 	end
+
 	lastFireflyUpdate = now
+	fireflyWalking = true
+	fireflyRunId += 1
+	local myRunId = fireflyRunId
 
-	local hrp = getHRP()
-	if not hrp then
-		return -- wait for the character to load or respawn
-	end
+	task.spawn(function()
+		while alive and fireflyOn and fireflyRunId == myRunId do
+			local character = LocalPlayer.Character
+			local hrp = getHRP()
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 
-	local firefly = getPath(workspace, "Worlds", "World2", "FireflyMeadowClient", "Firefly")
-	if not firefly or not (firefly:IsA("Model") or firefly:IsA("BasePart")) then
-		if not fireflyWarned then
-			fireflyWarned = true
-			warn("[ReelHelper] couldn't find workspace.Worlds.World2.FireflyMeadowClient.Firefly as a Model or BasePart")
+			if not hrp or not humanoid or humanoid.Health <= 0 then
+				task.wait(0.5)
+			else
+				local target, targetPosition = getNearestFirefly(hrp)
+				if not target or not targetPosition then
+					if not fireflyWarned then
+						fireflyWarned = true
+						warn("[ReelHelper] couldn't find any Firefly models under FireflyMeadowClient")
+					end
+					task.wait(1)
+				else
+					fireflyWarned = false
+					local path = PathfindingService:CreatePath({
+						AgentRadius = 2,
+						AgentHeight = 5,
+						AgentCanJump = true,
+					})
+
+					local computed = pcall(function()
+						path:ComputeAsync(hrp.Position, targetPosition)
+					end)
+
+					if computed and path.Status == Enum.PathStatus.Success then
+						for _, waypoint in ipairs(path:GetWaypoints()) do
+							if not alive or not fireflyOn or fireflyRunId ~= myRunId then
+								break
+							end
+
+							if not humanoid.Parent or humanoid.Health <= 0 then
+								break
+							end
+
+							if waypoint.Action == Enum.PathWaypointAction.Jump then
+								humanoid.Jump = true
+							end
+
+							local reached = false
+							local moveConnection = humanoid.MoveToFinished:Connect(function()
+								reached = true
+							end)
+							humanoid:MoveTo(waypoint.Position)
+							local moveStart = os.clock()
+							while not reached and os.clock() - moveStart < 3 do
+								if not alive or not fireflyOn or fireflyRunId ~= myRunId then
+									break
+								end
+								task.wait(0.1)
+							end
+							moveConnection:Disconnect()
+
+							if not reached then
+								break -- path blocked or waypoint timed out; find a fresh path
+							end
+						end
+					else
+						dbg("no walkable path to nearest Firefly")
+					end
+
+					task.wait(fireflyInterval)
+				end
+			end
 		end
-		return
-	end
 
-	local targetCFrame = hrp.CFrame * CFrame.new(0, fireflyHeight, 0)
-	local ok, err = pcall(function()
-		if firefly:IsA("Model") then
-			firefly:PivotTo(targetCFrame)
-		else
-			firefly.CFrame = targetCFrame
+		local currentHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		local currentRoot = getHRP()
+		if currentHumanoid and currentRoot then
+			currentHumanoid:MoveTo(currentRoot.Position)
 		end
+		fireflyWalking = false
 	end)
-
-	if ok then
-		fireflyWarned = false
-	elseif not fireflyWarned then
-		fireflyWarned = true
-		warn("[ReelHelper] couldn't move Firefly:", err)
-	end
 end
 
 -- ===== main loop =====
@@ -1059,6 +1165,8 @@ local function cleanup()
 	autoOn = false
 	autoHoldOn = false
 	goldenOn = false
+	fireflyOn = false
+	fireflyRunId += 1
 	collectOn = false
 	challengeOn = false
 	stopAutoHold()
@@ -1490,28 +1598,19 @@ MiscTab:CreateToggle({
 	Callback = function(value)
 		fireflyOn = value
 		lastFireflyUpdate = 0 -- update immediately when enabled
-		dbg(value and "auto firefly started" or "auto firefly stopped")
+		if not value then
+			fireflyRunId += 1
+		end
+		dbg(value and "walking to nearest Firefly" or "auto Firefly walk stopped")
 	end,
 })
 
 MiscTab:CreateSlider({
-	Name = "Height above player (studs)",
-	Range = { 2, 20 },
-	Increment = 1,
-	Suffix = "studs",
-	CurrentValue = 6,
-	Flag = "FireflyHeight",
-	Callback = function(value)
-		fireflyHeight = value
-	end,
-})
-
-MiscTab:CreateSlider({
-	Name = "Follow update interval (s)",
-	Range = { 0.03, 0.5 },
-	Increment = 0.01,
+	Name = "Repath interval (s)",
+	Range = { 0.5, 5 },
+	Increment = 0.5,
 	Suffix = "s",
-	CurrentValue = 0.05,
+	CurrentValue = 1.5,
 	Flag = "FireflyInterval",
 	Callback = function(value)
 		fireflyInterval = value
